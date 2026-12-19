@@ -3,7 +3,7 @@
 > DeepSeek Harness 插件（ESM）。本版是 2026-11-08 对照钱学森/宋健《工程控制论》
 > （第三版）重读后的**重构**，不是调参。理论依据与旧版的错位见下文。
 >
-> 包：`@boomzzzzzz/dsh-cybernetics@0.3.0`　运行时版本常量：`v5.0`
+> 包：`@boomzzzzzz/dsh-cybernetics@0.3.1`　运行时版本常量：`v5.0`
 
 ## 一、为什么重构：章节选错了
 
