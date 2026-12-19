@@ -67,7 +67,7 @@ export function registerCyberneticsTools(ctx, d) {
         `可靠性（跨会话样本 n=${est.n}）: 失败 ${est.k}  λ=${fmtPct(est.rate)} ${fmtCI(est.lo, est.hi)}` +
           `  MTBF=${est.mtbf == null ? '—' : est.mtbf.toFixed(1)} 次/失败`,
         `故障类型: 暂态 ${rel.kinds.transient}  确定性 ${rel.kinds.deterministic}  可纠正 ${rel.kinds.agent}` +
-          `  致命 ${rel.kinds.fatal}  未归类 ${rel.kinds.unknown}`,
+          `  致命 ${rel.kinds.fatal}  取消 ${rel.kinds.cancelled}  未归类 ${rel.kinds.unknown}`,
       ]
       const rows = toolEstimates(rel, { minSamples: cfg.reliability.minSamples, limit: 8 })
       if (rows.length) {
@@ -155,7 +155,7 @@ export function registerCyberneticsTools(ctx, d) {
           `  MTBF=${est.mtbf == null ? '—' : est.mtbf.toFixed(1)} 次/失败`,
         `未配对调用: ${r.unpaired}${r.pre > 0 ? `（${fmtPct(r.unpaired / r.pre)}）` : ''}  浪费重试: ${r.wastedRetries}`,
         `故障类型: 暂态 ${r.rel.kinds.transient}  确定性 ${r.rel.kinds.deterministic}  可纠正 ${r.rel.kinds.agent}` +
-          `  致命 ${r.rel.kinds.fatal}  未归类 ${r.rel.kinds.unknown}`,
+          `  致命 ${r.rel.kinds.fatal}  取消 ${r.rel.kinds.cancelled}  未归类 ${r.rel.kinds.unknown}`,
         `告警: ${Object.keys(r.alarms).length ? Object.entries(r.alarms).map(([k, v]) => `${k} ${v}`).join('  ') : '无'}`,
       ]
       const rows = toolEstimates(r.rel, { minSamples: cfg.reliability.minSamples, limit: 10 })

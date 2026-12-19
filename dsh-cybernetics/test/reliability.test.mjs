@@ -79,6 +79,16 @@ test('故障分类：确定性 / 可纠正 / 暂态 / 致命 / 未归类', () =>
   assert.equal(enospc.kind, 'fatal')
   const invalid = classifyFault({ isError: true, error: { message: 'missing required parameter: goal', info: { code: 'INVALID_ARGUMENT' } } })
   assert.equal(invalid.kind, 'deterministic')
+  // 取消类不是故障（父 run_code 结束/异常、Promise.all 连带取消、请求 abort）
+  const cancelled = classifyFault({ isError: true, error: { message: 'Error: tool call aborted', info: { code: 'ABORTED' } } })
+  assert.equal(cancelled.kind, 'cancelled')
+  const waitAborted = classifyFault({ isError: true, error: { message: 'Error: wait_agent aborted: run_code settled', info: { code: 'TEAM_WAIT_ABORTED' } } })
+  assert.equal(waitAborted.kind, 'cancelled')
+  const webAborted = classifyFault({ isError: true, error: { message: 'Error: DeepSeek web request aborted', info: { code: 'WEB_ABORTED' } } })
+  assert.equal(webAborted.kind, 'cancelled')
+  // ECONNABORTED 是网络暂态，不能被"aborted"误伤
+  const econnAborted = classifyFault({ isError: true, error: { message: 'ECONNABORTED: socket hang up', info: { code: 'ECONNABORTED' } } })
+  assert.equal(econnAborted.kind, 'transient')
   const vague = classifyFault({ isError: true, error: { message: 'boom' } })
   assert.equal(vague.kind, 'unknown')
   assert.equal(classifyFault({ isError: false }), null)
@@ -100,8 +110,13 @@ test('recordResult：工具级与全局计数一致', () => {
   assert.equal(rel.n, 3)
   assert.equal(rel.k, 1)
   assert.equal(rel.kinds.deterministic, 1)
-  assert.equal(rel.perTool.get('bash').n, 2)
-  assert.equal(rel.perTool.get('bash').k, 1)
+  // 取消类：计入调用样本，但不计入失败与故障类型
+  const rel2 = createReliability()
+  recordResult(rel2, 'bash', false, 'cancelled')
+  assert.equal(rel2.n, 1)
+  assert.equal(rel2.k, 0)
+  assert.equal(rel2.kinds.cancelled, 1)
+  assert.equal(rel2.kinds.fatal, 0)
 })
 
 test('toolEstimates：样本不足被过滤，按 λ 降序，limit 生效', () => {

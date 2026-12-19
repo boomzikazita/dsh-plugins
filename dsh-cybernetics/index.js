@@ -165,7 +165,7 @@ export function apply(ctx, config = {}) {
       const code = Number.isFinite(structured) ? structured : m ? Number(m[1]) : null
       if (code !== null && code !== 0) exitInfo = bashExitDelta(code, execArgsText(exec))
     }
-    const failed = isError || !!exitInfo?.failed
+    let failed = isError || !!exitInfo?.failed
 
     let kind = null
     let errorType = null
@@ -184,6 +184,8 @@ export function apply(ctx, config = {}) {
         errorType = cls?.code ?? null
       }
       if (!kind) kind = 'unknown'
+      // 取消类不是故障：不计失败、不推进告警状态机、不算浪费重试
+      if (kind === 'cancelled') failed = false
     }
 
     // 耗时观测

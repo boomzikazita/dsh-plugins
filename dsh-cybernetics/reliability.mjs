@@ -16,7 +16,7 @@
 
 export const RELIABILITY_VERSION = 'r1'
 
-export const FAULT_KINDS = ['transient', 'deterministic', 'agent', 'fatal', 'unknown']
+export const FAULT_KINDS = ['transient', 'deterministic', 'agent', 'cancelled', 'fatal', 'unknown']
 
 // 每个工具允许的连续重试预算（只是策略口径，插件不强制；用于报告"预算内可恢复上限"）
 export const DEFAULT_RETRY_BUDGET = {
@@ -28,7 +28,10 @@ export const DEFAULT_RETRY_BUDGET = {
   default: 1,
 }
 
-const FATAL_RE = /transported|abort|enospc|enomem|\beio\b|out of memory|disk full/i
+// 调用被取消（父 run_code 结束或异常、Promise.all 连带取消、请求被 abort）不是故障：
+// 它不消耗重试预算，也不该进告警。必须先于 FATAL_RE 判定。
+const CANCELLED_RE = /(?<!econn)aborted|cancelled|canceled|run_code settled|request aborted/i
+const FATAL_RE = /transported|enospc|enomem|\beio\b|out of memory|disk full/i
 const DETERMINISTIC_RE = /sandbox|denied|eacces|eperm|permission|invalid|must be|required|unknown tool|unsupported|read-only file system|enoent|no such file/i
 const AGENT_RE = /not observed|stale|verbatim|no replacement|multiple occurrences|ambiguous|did not appear|fs_edit|fs_ambiguous|fs_not_observed|fs_stale/i
 const TRANSIENT_RE = /timeout|timed out|econnreset|econnrefused|econnaborted|epipe|network|socket|temporar|rate limit|429|eagain/i
@@ -42,7 +45,8 @@ export function classifyFault(result, maxMsg = 120) {
   const message = typeof error.message === 'string' ? error.message : ''
   const hay = `${code} ${message}`
   let kind = 'unknown'
-  if (FATAL_RE.test(hay)) kind = 'fatal'
+  if (CANCELLED_RE.test(hay)) kind = 'cancelled'
+  else if (FATAL_RE.test(hay)) kind = 'fatal'
   else if (DETERMINISTIC_RE.test(hay)) kind = 'deterministic'
   else if (AGENT_RE.test(hay)) kind = 'agent'
   else if (TRANSIENT_RE.test(hay)) kind = 'transient'
@@ -81,6 +85,12 @@ export function recordResult(rel, tool, failed, kind) {
   }
   rel.n += 1
   e.n += 1
+  // 取消类：计入调用样本与「取消」计数，但不算失败（不进 λ、不触发告警、不算浪费重试）
+  if (kind === 'cancelled') {
+    rel.kinds.cancelled += 1
+    e.kinds.cancelled += 1
+    return e
+  }
   if (failed) {
     rel.k += 1
     e.k += 1
@@ -180,17 +190,19 @@ export function toolLine(tool, est, { budget } = {}) {
   const mtbf = est.mtbf == null ? '—' : est.mtbf.toFixed(1)
   const base = `${tool}  n=${est.n}  λ=${fmtPct(est.rate)} ${fmtCI(est.lo, est.hi)}  MTBF=${mtbf}次/失败`
   const kinds = est.kinds || zeroKinds()
-  const total = Object.values(kinds).reduce((a, b) => a + b, 0)
-  if (!est.k || total === 0) return `${base}  无失败`
-  const share = (k) => (kinds[k] / total) * 100
-  const unknownOnly = kinds.unknown === total
+  const cancelNote = kinds.cancelled ? `（另有取消 ${kinds.cancelled}）` : ''
+  const total = FAULT_KINDS.reduce((a, k) => a + (kinds[k] || 0), 0)
+  if (!est.k || total === 0) return `${base}  无失败${cancelNote}`
+  const share = (k) => (total ? (kinds[k] / total) * 100 : 0)
+  const failTotal = total - kinds.cancelled   // 取消不算失败，不能稀释可恢复上限的分母
+  const unknownOnly = failTotal > 0 && kinds.unknown === failTotal
   const recover = unknownOnly
     ? '—（未归类，无法估计）'
-    : kinds.transient === 0
+    : kinds.transient === 0 || failTotal === 0
       ? '0%（无暂态故障，重试无收益）'
-      : fmtPct(retryRecoveryBound(est.rate, kinds.transient / total, b))
+      : fmtPct(retryRecoveryBound(est.rate, kinds.transient / failTotal, b))
   return `${base}  类型: 暂态${share('transient').toFixed(0)}% 确定${share('deterministic').toFixed(0)}% 可纠${share('agent').toFixed(0)}% 致命${share('fatal').toFixed(0)}%` +
-    `  重试预算=${b} 可恢复上限=${recover}`
+    `  取消${share('cancelled').toFixed(0)}%  重试预算=${b} 可恢复上限=${recover}`
 }
 
 /** 从可靠性计数器生成按工具的估计列表（按 λ 降序，n≥minSamples 优先） */
