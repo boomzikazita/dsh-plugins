@@ -36,6 +36,29 @@ const DETERMINISTIC_RE = /sandbox|denied|eacces|eperm|permission|invalid|must be
 const AGENT_RE = /not observed|stale|verbatim|no replacement|multiple occurrences|ambiguous|did not appear|fs_edit|fs_ambiguous|fs_not_observed|fs_stale/i
 const TRANSIENT_RE = /timeout|timed out|econnreset|econnrefused|econnaborted|epipe|network|socket|temporar|rate limit|429|eagain/i
 
+// 策略面（沙箱拒绝 / 提权被拒 / 可写目录非法）不是工具可靠性问题：
+// 它由会话策略与人工审批决定，重试同一调用不会变，也不该混进 λ 的解释里。
+const POLICY_TYPES = new Set([
+  'FS_SANDBOX_DENIED',
+  'SANDBOX_INVALID_ROOT',
+  'SANDBOX_ESCALATION_REJECTED',
+  'SANDBOX_DENIED',
+  'ESCALATION_REJECTED',
+  'sandbox-denied',
+])
+const POLICY_RE = /\[sandbox:|escalation (?:rejected|available)|danger-full-access/i
+
+/** 等人（审批 / 回答 / 子代理）的工具：耗时是"人没动"，不是"工具慢" */
+export const APPROVAL_WAIT_TOOLS = new Set(['cybernetics_sandbox_mode', 'ask_user_question', 'wait_agent'])
+
+/** 一条失败记录是否属策略面（沙箱/审批）；旧日志回放也用它，避免沿用当年错误的 kind */
+export function isPolicyFault(e) {
+  if (!e) return false
+  if (e.kind === 'policy') return true
+  if (typeof e.errorType === 'string' && POLICY_TYPES.has(e.errorType)) return true
+  return POLICY_RE.test(typeof e.errMsg === 'string' ? e.errMsg : '')
+}
+
 /** 结构化错误码优先，其次按消息归类 */
 export function classifyFault(result, maxMsg = 120) {
   if (!result || result.isError !== true) return null
@@ -45,7 +68,8 @@ export function classifyFault(result, maxMsg = 120) {
   const message = typeof error.message === 'string' ? error.message : ''
   const hay = `${code} ${message}`
   let kind = 'unknown'
-  if (CANCELLED_RE.test(hay)) kind = 'cancelled'
+  if (isPolicyFault({ errorType: code, errMsg: message })) kind = 'policy'
+  else if (CANCELLED_RE.test(hay)) kind = 'cancelled'
   else if (FATAL_RE.test(hay)) kind = 'fatal'
   else if (DETERMINISTIC_RE.test(hay)) kind = 'deterministic'
   else if (AGENT_RE.test(hay)) kind = 'agent'
@@ -54,15 +78,28 @@ export function classifyFault(result, maxMsg = 120) {
   return { kind, code: code || null, errorType: code || kind, errMsg }
 }
 
-/** bash 非零退出码 → 归类：约定非零为 benign（grep 无匹配等），其余按命令判断 */
-export function classifyBashExit({ code, benign, token }) {
+/**
+ * bash 非零退出码 → 归类。
+ * 退出码本身只说明"非零"，不说明原因：约定命令的非零算 benign（grep 无匹配等），
+ * 其余必须看输出才能区分"路径写错（确定性）"与"探测性非零（可纠正）"，
+ * 两者都不该落进 unknown——否则周报的"未归类"比例会把整个故障构成糊掉。
+ */
+export function classifyBashExit({ code, benign, token, output }) {
   if (!Number.isFinite(code) || code === 0) return null
   if (benign) return null
   // 127=命令不存在、126=不可执行：确定性（重试同命令不会变）
   if (code === 127 || code === 126) return { kind: 'deterministic', code: `exit-${code}`, token: token || '' }
   // 124=timeout 命令、137=被 kill：暂态
   if (code === 124 || code === 137) return { kind: 'transient', code: `exit-${code}`, token: token || '' }
-  return { kind: 'unknown', code: `exit-${code}`, token: token || '' }
+  const hay = typeof output === 'string' ? output : ''
+  let kind = 'unknown'
+  if (hay) {
+    if (isPolicyFault({ errMsg: hay })) kind = 'policy'
+    else if (DETERMINISTIC_RE.test(hay)) kind = 'deterministic'
+    else if (AGENT_RE.test(hay)) kind = 'agent'
+    else if (TRANSIENT_RE.test(hay)) kind = 'transient'
+  }
+  return { kind, code: `exit-${code}`, token: token || '' }
 }
 
 function zeroKinds() {
@@ -72,7 +109,7 @@ function zeroKinds() {
 }
 
 export function createReliability() {
-  return { n: 0, k: 0, perTool: new Map(), kinds: zeroKinds(), wastedRetries: 0 }
+  return { n: 0, k: 0, policy: 0, perTool: new Map(), kinds: zeroKinds(), wastedRetries: 0 }
 }
 
 /** 记录一次结果（就地更新可靠性计数器）。kind 对成功传 null */
@@ -89,6 +126,12 @@ export function recordResult(rel, tool, failed, kind) {
   if (kind === 'cancelled') {
     rel.kinds.cancelled += 1
     e.kinds.cancelled += 1
+    return e
+  }
+  // 策略面：计入调用样本，但不计入失败（不进 λ、不触发告警、不算浪费重试），单列可查
+  if (kind === 'policy') {
+    rel.policy += 1
+    e.policy = (e.policy ?? 0) + 1
     return e
   }
   if (failed) {
@@ -164,6 +207,10 @@ const LEGACY_TYPE_MAP = {
 /** 从旧格式日志行推导故障类型（回放/rollup 兼容用） */
 export function kindFromLegacy(e) {
   if (!e) return 'unknown'
+  // 旧账优先按事实重判，不能沿用当年写错的 kind：
+  // ABORTED 是父调用结束/被取消，历史上曾记成 fatal；沙箱拒绝历史上曾记成 deterministic。
+  if (isPolicyFault(e)) return 'policy'
+  if (e.errorType === 'ABORTED') return 'cancelled'
   if (FAULT_KINDS.includes(e.kind)) return e.kind
   if (Number.isFinite(e.exitCode) && e.exitCode !== 0 && !e.exitBenign) {
     const c = classifyBashExit({ code: e.exitCode, benign: false, token: e.cmd })
@@ -233,10 +280,17 @@ export function rollupRecords(records, { since = 0, now = Date.now() } = {}) {
   let pre = 0
   let res = 0
   let wasted = 0
+  let firstTs = 0
+  let lastTs = 0
   const slow = new Map()
+  const wait = new Map()
   const perSession = new Map()
 
   for (const e of window) {
+    if (Number.isFinite(e.ts)) {
+      if (!firstTs || e.ts < firstTs) firstTs = e.ts
+      if (e.ts > lastTs) lastTs = e.ts
+    }
     if (e.sid) sessions.add(e.sid)
     if (e.event === 'pre-execute') {
       pre += 1
@@ -260,13 +314,16 @@ export function rollupRecords(records, { since = 0, now = Date.now() } = {}) {
     const sid = e.sid || 'unknown'
     const ps = perSession.get(sid) ?? { sid, n: 0, k: 0 }
     ps.n += 1
-    if (failed) ps.k += 1
+    // 取消与策略面不是"这个会话失败了"，不能算进会话级失败数
+    if (failed && kind !== 'cancelled' && kind !== 'policy') ps.k += 1
     perSession.set(sid, ps)
     if (Number.isFinite(e.dtMs)) {
-      const d = slow.get(tool) ?? { total: 0, count: 0 }
+      // 等人工审批的时间不是计算耗时：单列，不占「最慢工具」榜
+      const bucket = APPROVAL_WAIT_TOOLS.has(tool) ? wait : slow
+      const d = bucket.get(tool) ?? { total: 0, count: 0 }
       d.total += e.dtMs
       d.count += 1
-      slow.set(tool, d)
+      bucket.set(tool, d)
     }
   }
 
@@ -274,6 +331,10 @@ export function rollupRecords(records, { since = 0, now = Date.now() } = {}) {
     .map(([tool, d]) => ({ tool, avgMs: Math.round(d.total / Math.max(1, d.count)), count: d.count }))
     .sort((a, b) => b.avgMs - a.avgMs)
     .slice(0, 5)
+
+  const approvalWait = [...wait.entries()]
+    .map(([tool, d]) => ({ tool, avgMs: Math.round(d.total / Math.max(1, d.count)), count: d.count }))
+    .sort((a, b) => b.count - a.count)
 
   return {
     since,
@@ -286,6 +347,8 @@ export function rollupRecords(records, { since = 0, now = Date.now() } = {}) {
     alarms,
     wastedRetries: wasted,
     slowest,
+    approvalWait,
+    coverage: { firstTs, lastTs },
     perSession: [...perSession.values()].sort((a, b) => b.n - a.n),
   }
 }

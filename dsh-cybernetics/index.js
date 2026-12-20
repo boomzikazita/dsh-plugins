@@ -160,10 +160,15 @@ export function apply(ctx, config = {}) {
     // bash 的命令级失败不进 isError，只在输出里留 `[exit code: N]`；这是主要失败模式，必须单列
     let exitInfo = null
     if (!isError && BASH_TOOLS.has(tool)) {
+      const text = textContentOf(result)
       const structured = result?.value?.exitCode
-      const m = Number.isFinite(structured) ? null : /\[exit code: (\d+)\]/.exec(textContentOf(result))
+      const m = Number.isFinite(structured) ? null : /\[exit code: (\d+)\]/.exec(text)
       const code = Number.isFinite(structured) ? structured : m ? Number(m[1]) : null
-      if (code !== null && code !== 0) exitInfo = bashExitDelta(code, execArgsText(exec))
+      if (code !== null && code !== 0) {
+        exitInfo = bashExitDelta(code, execArgsText(exec))
+        // 退出码只说明"非零"，不说明原因：把输出交回分类器，否则 110 条 exit-1/2 全落 unknown
+        exitInfo.output = text
+      }
     }
     let failed = isError || !!exitInfo?.failed
 
@@ -182,6 +187,9 @@ export function apply(ctx, config = {}) {
         const cls = classifyBashExit(exitInfo)
         kind = cls?.kind ?? 'unknown'
         errorType = cls?.code ?? null
+        // 落盘输出尾部：事后复盘/回放时没有它就无法归因（曾致"未归类 88%"）
+        const tail = (exitInfo.output || '').replace(/\s+/g, ' ').trim()
+        if (tail) errMsg = tail.slice(-200)
       }
       if (!kind) kind = 'unknown'
       // 取消类不是故障：不计失败、不推进告警状态机、不算浪费重试

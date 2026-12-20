@@ -14,6 +14,26 @@ import { rateEstimate, toolEstimates, toolLine, rollupRecords } from './reliabil
 const fmtPct = (x, d = 1) => `${(x * 100).toFixed(d)}%`
 const fmtCI = (lo, hi) => `[${fmtPct(lo)}, ${fmtPct(hi)}]`
 
+const pad2 = (n) => String(n).padStart(2, '0')
+function fmtTs(t) {
+  const d = new Date(t)
+  return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+}
+/**
+ * 窗口实覆盖：日志按大小轮转、只能保住最近若干行。
+ * 不自报"覆盖到哪"，"最近 N 天"就是个谎——实测曾把 7 天报成 48 小时。
+ */
+function coverageLine(cov, days) {
+  const first = cov?.firstTs ?? 0
+  const last = cov?.lastTs ?? 0
+  if (!first || !last || last <= first) return '窗口实覆盖: 无数据'
+  const spanH = (last - first) / 3600000
+  const wantH = days * 24
+  const pct = wantH > 0 ? Math.min(1, spanH / wantH) : 1
+  const tail = pct < 0.95 ? '  ⚠ 日志不足以覆盖整个窗口，以下数字只代表后半段' : ''
+  return `窗口实覆盖: ${fmtTs(first)} → ${fmtTs(last)}（${spanH.toFixed(1)} 小时，占 ${days} 天的 ${(pct * 100).toFixed(0)}%）${tail}`
+}
+
 function readLogLines(logFile, maxLines) {
   const files = []
   for (let i = 3; i >= 1; i -= 1) files.push(`${logFile}.${i}`)
@@ -136,7 +156,7 @@ export function registerCyberneticsTools(ctx, d) {
     description: '跨会话汇总（多级结构的上层协调）：读状态日志，按时间窗统计会话/调用/失败率及置信区间、按工具的 λ、故障类型构成、告警、浪费重试与最慢工具。',
     parameters: {
       days: { type: 'number', description: '回看天数，默认 7' },
-      limit: { type: 'number', description: '最多读取日志行数，默认 5000' },
+      limit: { type: 'number', description: '最多读取日志行数，默认 400000（须覆盖整个窗口；过小会把「最近 N 天」截成最近半天）' },
     },
     output: {
       schema: { type: 'string', description: '跨会话汇总文本' },
@@ -144,18 +164,20 @@ export function registerCyberneticsTools(ctx, d) {
     },
     async execute(input) {
       const days = Number.isFinite(input?.days) ? Math.max(0, input.days) : 7
-      const limit = Number.isFinite(input?.limit) ? Math.max(100, input.limit) : 5000
+      const limit = Number.isFinite(input?.limit) ? Math.max(100, input.limit) : 400000
       const since = Date.now() - days * 24 * 3600 * 1000
       const records = parseLines(readLogLines(logFile, limit))
       const r = rollupRecords(records, { since })
       const est = rateEstimate(r.rel.k, r.rel.n)
       const lines = [
         `[cybernetics] 跨会话汇总 ${VERSION}（最近 ${days} 天）`,
+        coverageLine(r.coverage, days),
         `会话 ${r.sessions}  调用 ${r.res}  失败 ${r.rel.k}  λ=${fmtPct(est.rate)} ${fmtCI(est.lo, est.hi)}` +
           `  MTBF=${est.mtbf == null ? '—' : est.mtbf.toFixed(1)} 次/失败`,
         `未配对调用: ${r.unpaired}${r.pre > 0 ? `（${fmtPct(r.unpaired / r.pre)}）` : ''}  浪费重试: ${r.wastedRetries}`,
         `故障类型: 暂态 ${r.rel.kinds.transient}  确定性 ${r.rel.kinds.deterministic}  可纠正 ${r.rel.kinds.agent}` +
-          `  致命 ${r.rel.kinds.fatal}  取消 ${r.rel.kinds.cancelled}  未归类 ${r.rel.kinds.unknown}`,
+          `  致命 ${r.rel.kinds.fatal}  取消 ${r.rel.kinds.cancelled}  未归类 ${r.rel.kinds.unknown}` +
+          `  策略面 ${r.rel.policy}（不计入 λ）`,
         `告警: ${Object.keys(r.alarms).length ? Object.entries(r.alarms).map(([k, v]) => `${k} ${v}`).join('  ') : '无'}`,
       ]
       const rows = toolEstimates(r.rel, { minSamples: cfg.reliability.minSamples, limit: 10 })
@@ -167,6 +189,9 @@ export function registerCyberneticsTools(ctx, d) {
       }
       if (r.slowest.length) {
         lines.push(`最慢: ${r.slowest.map((t) => `${t.tool}(${t.avgMs}ms×${t.count})`).join(' ')}`)
+      }
+      if (r.approvalWait?.length) {
+        lines.push(`等审批(非计算耗时): ${r.approvalWait.map((t) => `${t.tool}(${(t.avgMs / 1000).toFixed(0)}s×${t.count})`).join(' ')}`)
       }
       return lines.join('\n')
     },

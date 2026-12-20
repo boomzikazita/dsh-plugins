@@ -68,7 +68,8 @@ test('重试预算：工具专属优先，未知工具走 default', () => {
 
 test('故障分类：确定性 / 可纠正 / 暂态 / 致命 / 未归类', () => {
   const sandbox = classifyFault({ isError: true, error: { message: 'Writing outside the workspace is blocked by sandbox', info: { code: 'FS_SANDBOX_DENIED' } } })
-  assert.equal(sandbox.kind, 'deterministic')
+  // 沙箱拒绝由会话策略与审批决定，不是工具坏了：单列 policy，不进 λ
+  assert.equal(sandbox.kind, 'policy')
   const edit = classifyFault({ isError: true, error: { message: 'The text to replace did not appear verbatim', info: { code: 'FS_EDIT_NOT_FOUND' } } })
   assert.equal(edit.kind, 'agent')
   const notObserved = classifyFault({ isError: true, error: { message: 'File has not been read in this session', info: { code: 'FS_NOT_OBSERVED' } } })
@@ -181,7 +182,7 @@ test('rollupRecords：未配对调用按 pre-res 计（不为负）', () => {
 
 test('旧日志 kind 推导：errorType / exitCode / 已知 kind 三种来源', () => {
   assert.equal(kindFromLegacy({ kind: 'transient' }), 'transient')
-  assert.equal(kindFromLegacy({ errorType: 'sandbox-denied' }), 'deterministic')
+  assert.equal(kindFromLegacy({ errorType: 'sandbox-denied' }), 'policy')
   assert.equal(kindFromLegacy({ errorType: 'FS_NOT_OBSERVED' }), 'agent')
   assert.equal(kindFromLegacy({ errorType: 'timeout' }), 'transient')
   assert.equal(kindFromLegacy({ errorType: 'other' }), 'unknown')
@@ -197,4 +198,46 @@ test('toolLine：零失败工具只报 n/λ/区间/MTBF，不印 0% 类型构成
   const line = toolLine('write', est, { budget: { write: 0, default: 1 } })
   assert.match(line, /无失败/)
   assert.doesNotMatch(line, /类型:/)
+})
+
+test('bash 非零退出按输出归类：不再一律 unknown', () => {
+  const noSuch = classifyBashExit({ code: 2, benign: false, token: 'ls', output: "ls: cannot access '/x': No such file or directory" })
+  assert.equal(noSuch.kind, 'deterministic')
+  const netDown = classifyBashExit({ code: 1, benign: false, token: 'curl', output: 'curl: (6) Could not resolve host: network' })
+  assert.equal(netDown.kind, 'transient')
+  const bare = classifyBashExit({ code: 2, benign: false, token: 'ls', output: '' })
+  assert.equal(bare.kind, 'unknown')
+  assert.equal(classifyBashExit({ code: 1, benign: true, token: 'grep', output: '' }), null)
+})
+
+test('策略面失败单列：计入调用样本，不进 λ', () => {
+  const rel = createReliability()
+  recordResult(rel, 'bash', true, 'policy')
+  recordResult(rel, 'bash', false, null)
+  assert.equal(rel.n, 2)
+  assert.equal(rel.k, 0)
+  assert.equal(rel.policy, 1)
+})
+
+test('旧账回放：ABORTED 归取消、沙箱类归策略面，不沿用当年写错的 kind', () => {
+  assert.equal(kindFromLegacy({ kind: 'fatal', errorType: 'ABORTED', errMsg: 'tool call aborted' }), 'cancelled')
+  assert.equal(kindFromLegacy({ kind: 'deterministic', errorType: 'FS_SANDBOX_DENIED' }), 'policy')
+  assert.equal(kindFromLegacy({ errorType: 'SANDBOX_INVALID_ROOT' }), 'policy')
+})
+
+test('rollup：取消/策略面不计入失败，且自报窗口覆盖区间', () => {
+  const now = 1_700_000_000_000
+  const recs = [
+    { ts: now - 4000, event: 'result', sid: 'a', tool: 'bash', failed: false, delta: 0 },
+    { ts: now - 3000, event: 'result', sid: 'a', tool: 'bash', failed: true, delta: 1, kind: 'fatal', errorType: 'ABORTED', errMsg: 'tool call aborted' },
+    { ts: now - 2000, event: 'result', sid: 'a', tool: 'bash', failed: true, delta: 1, errorType: 'FS_SANDBOX_DENIED' },
+    { ts: now - 1000, event: 'result', sid: 'a', tool: 'bash', failed: true, delta: 1, errorType: 'exit-1', exitCode: 1, cmd: 'cat' },
+  ]
+  const r = rollupRecords(recs, { since: now - 10_000, now })
+  assert.equal(r.res, 4)
+  assert.equal(r.rel.k, 1)
+  assert.equal(r.rel.policy, 1)
+  assert.equal(r.rel.kinds.cancelled, 1)
+  assert.equal(r.coverage.firstTs, now - 4000)
+  assert.equal(r.coverage.lastTs, now - 1000)
 })
