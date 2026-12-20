@@ -178,7 +178,8 @@ export function registerCyberneticsTools(ctx, d) {
         `故障类型: 暂态 ${r.rel.kinds.transient}  确定性 ${r.rel.kinds.deterministic}  可纠正 ${r.rel.kinds.agent}` +
           `  致命 ${r.rel.kinds.fatal}  取消 ${r.rel.kinds.cancelled}  未归类 ${r.rel.kinds.unknown}` +
           `  策略面 ${r.rel.policy}（不计入 λ）`,
-        `告警: ${Object.keys(r.alarms).length ? Object.entries(r.alarms).map(([k, v]) => `${k} ${v}`).join('  ') : '无'}`,
+        // 告警是历史上真的发射过的条目，无法按今天的口径重判：标明"当时判定"，免得和"致命 0"自相矛盾
+        `告警(历史事件，按当时判定): ${Object.keys(r.alarms).length ? Object.entries(r.alarms).map(([k, v]) => `${k} ${v}`).join('  ') : '无'}`,
       ]
       const rows = toolEstimates(r.rel, { minSamples: cfg.reliability.minSamples, limit: 10 })
       if (rows.length) {
